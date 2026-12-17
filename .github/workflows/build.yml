@@ -39,7 +39,43 @@ jobs:
           ls "$app/PlugIns" "$app/Extensions"
           mkdir Payload && cp -R "$app" Payload/ && zip -qry Frame.ipa Payload
 
+      - name: Check the parts
+        run: |
+          app=build/Build/Products/Release-iphoneos/Frame.app
+          lock="$app/Extensions/FrameLock.appex"; controls="$app/PlugIns/FrameControls.appex"
+          test -x "$app/Frame"; test -x "$lock/FrameLock"; test -x "$controls/FrameControls"
+          test "$(plutil -extract EXAppExtensionAttributes.EXExtensionPointIdentifier raw "$lock/Info.plist")" = com.apple.securecapture
+          test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$controls/Info.plist")" = com.apple.widgetkit-extension
+          plutil -extract NSCameraUsageDescription raw "$app/Info.plist"
+          for part in "$app" "$lock" "$controls"; do grep -rq FrameCaptureIntent "$part/Metadata.appintents"; done
+          echo "::notice title=Parts::app, lock screen camera and control are all inside; iOS $(plutil -extract MinimumOSVersion raw "$app/Info.plist")+, $(du -h Frame.ipa | cut -f1 | xargs), $(grep 'warning:' build.log | sort -u | wc -l | xargs) build warnings"
+
       - uses: actions/upload-artifact@v4
         with:
           name: Frame
           path: Frame.ipa
+
+      - name: Open it on a simulated iPhone
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          id=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print([x['udid'] for k in sorted(d) if 'iOS' in k for x in d[k] if 'iPhone' in x['name']][-1])")
+          xcodebuild build -project Frame.xcodeproj -scheme Frame -configuration Debug \
+            -destination "id=$id" -derivedDataPath sim CODE_SIGNING_ALLOWED=NO 2>&1 | tail -5
+          xcrun simctl boot "$id" || true
+          xcrun simctl bootstatus "$id" -b
+          xcrun simctl install "$id" sim/Build/Products/Debug-iphonesimulator/Frame.app
+          for screen in NO YES; do      # the first-time screen, then the camera screen
+            pid=$(xcrun simctl launch --terminate-running-process "$id" app.framecoach.k7x2m -welcomed $screen | awk '{print $NF}')
+            sleep 12
+            if ! ps -p "$pid" > /dev/null; then echo "::error title=Crash::Frame closed by itself (welcomed=$screen)"; exit 1; fi
+            xcrun simctl io "$id" screenshot "screen-$screen.png"
+          done
+          echo "::notice title=Simulator::Frame opens and stays open on both screens"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Screens
+          path: screen-*.png
+          if-no-files-found: ignore

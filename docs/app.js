@@ -1,20 +1,19 @@
-import { Composer } from './composer.js';
-import { Vision, Tracker } from './vision.js';
-import { Darkroom, LOOKS, recipe } from './look.js';
-import { store } from './store.js';
-import { openEditor, thumb } from './editor.js';
-import { LANGS, t, setLang, getLang, guessLang } from './words.js';
+import { Guide, plan, agree } from './composer.js?v=3';
+import { Darkroom, LOOKS, recipe, develop } from './look.js?v=3';
+import { store } from './store.js?v=3';
+import { openEditor, thumb } from './editor.js?v=3';
+import { LANGS, t, setLang, getLang, guessLang } from './words.js?v=3';
 
 const $ = id => document.getElementById(id);
 const video = $('video'), view = $('view'), draw = $('draw'), hint = $('hint');
-const composer = new Composer(), vision = new Vision(), tracker = new Tracker();
+const guide = new Guide();
 const MIN = 1, MAX = 4, GO = '#ccff52';
 const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
 const still = matchMedia('(prefers-reduced-motion:reduce)');
 
 let running = false, zoom = 1, zoomGoal = null, shown = null, lastShot = 0, stream = null;
 let result = { phase: 'searching', target: null, hint: 'look', icon: 'look' };
-let pickAt = null, own = null, sketch = null, scanUntil = 0, measure = false, light = 0;
+let sketch = null, scanUntil = 0, measure = false, light = 0;
 
 // ---------- settings and language ----------
 const settings = { autoZoom: true, autoShoot: false, voice: false, grid: false, look: 'asl', lang: guessLang() };
@@ -89,7 +88,7 @@ function readTilt() {
   let turn = Math.atan2(-motion.gx, -motion.gy) * 180 / Math.PI - pageAngle();
   turn = ((turn + 540) % 360) - 180;
   const next = Math.abs(turn) < 38 ? 0 : turn > 52 && turn < 128 ? 90 : turn < -52 && turn > -128 ? -90 : side;
-  if (next !== side) { side = next; composer.reset(); }
+  if (next !== side) { side = next; drop(); }
   return turn - side;
 }
 const toPage = p => side === 90 ? { x: 1 - p.y, y: p.x } : side === -90 ? { x: p.y, y: 1 - p.x } : p;
@@ -99,7 +98,7 @@ const toUpright = p => side === 90 ? { x: p.y, y: 1 - p.x } : side === -90 ? { x
 async function openCamera() {
   stream?.getTracks().forEach(k => k.stop());
   stream = await navigator.mediaDevices.getUserMedia({
-    audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } },
+    audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: 30, max: 30 } },
   });
   video.srcObject = stream;
   await video.play();
@@ -115,10 +114,10 @@ async function begin() {
   if (!navigator.mediaDevices?.getUserMedia) return showStart('insecure', 'again');
   try { await openCamera(); } catch (e) { return showStart(e.name === 'NotAllowedError' ? 'denied' : 'broken', 'again'); }
   goKey = 'loading'; go.textContent = t(goKey);
-  try { await (loaded ??= vision.load()); } catch (e) { console.error(e); loaded = null; return showStart('offline', 'again'); }
+  try { await (loaded ??= loadEyes()); } catch (e) { console.error(e); loaded = null; return showStart('offline', 'again'); }
   settings.started = true; keep(); awake();
   $('start').hidden = true;
-  if (!running) { running = true; requestAnimationFrame(paint); look(); }
+  if (!running) { running = true; requestAnimationFrame(paint); nextFrame(); }
 }
 $('go').onclick = () => { askMotion(); begin(); };
 document.addEventListener('visibilitychange', () => {
@@ -144,103 +143,135 @@ function upright(canvas, ctx, c, long) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
 
-// ---------- look at the picture, about ten times a second ----------
-const eye = document.createElement('canvas'), ectx = eye.getContext('2d', { willReadFrequently: true });
-const wide = document.createElement('canvas'), wctx = wide.getContext('2d', { willReadFrequently: true });
-function greyFrame() {                                       // whole picture at 1x, so zooming never disturbs the tracker
-  const c = crop(1), k = 224 / Math.max(c.w, c.h), W = Math.round(c.w * k), H = Math.round(c.h * k);
-  wide.width = W; wide.height = H;
-  wctx.drawImage(video, c.x, c.y, c.w, c.h, 0, 0, W, H);
-  const d = wctx.getImageData(0, 0, W, H).data, g = new Float32Array(W * H);
-  for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = d[j] * 0.3 + d[j + 1] * 0.59 + d[j + 2] * 0.11;
-  return { g, W, H };
+// ---------- two helpers in the background ----------
+// One follows the scene on every camera frame. The other, slower one finds faces and things.
+// The camera picture and the drawing never wait for either of them.
+let follower = null, seer = null, following = false, seeing = false, seenTime = 0;
+const answer = data => { seeing = false; if (data.error) console.warn(data.error); else seen(data); };
+async function loadEyes() {
+  follower?.terminate(); seer?.terminate?.(); following = seeing = false;
+  follower = new Worker(new URL('track-worker.js?v=3', import.meta.url), { type: 'module' });
+  follower.onmessage = ({ data }) => { following = false; moved(data); };
+  follower.onerror = e => { console.warn('follower', e.message); following = false; };
+  try {
+    const w = new Worker(new URL('see-worker.js?v=3', import.meta.url), { type: 'module' });
+    await new Promise((ok, no) => {
+      w.onerror = e => no(new Error(e.message));
+      w.onmessage = ({ data }) => data.ready ? ok() : no(new Error(data.failed));
+      w.postMessage({ load: true });
+    });
+    w.onmessage = ({ data }) => answer(data); seer = w;
+  } catch (e) {                                              // no graphics in the background here: look from the page itself
+    console.warn('finder moved to the page', e.message);
+    const { Vision } = await import('./vision.js?v=3'), v = new Vision(); await v.load();
+    seer = { postMessage: d => v.look(d).then(r => answer({ ...r, info: d.info }), x => answer({ error: String(x), info: d.info })) };
+  }
 }
+const shrink = (w, h) => { const c = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h }); return { c, x: c.getContext('2d') }; };
+const wide = shrink(120, 160), eye = shrink(240, 320);
+const bitmapOf = c => c.transferToImageBitmap ? c.transferToImageBitmap() : createImageBitmap(c);
+
+function nextFrame() {
+  if (!running) return;
+  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(onFrame); else requestAnimationFrame(onFrame);
+}
+const active = () => !document.hidden && $('edit').hidden && $('start').hidden && video.readyState >= 2 && video.videoWidth;
+let fresh = true;
+async function onFrame() {
+  nextFrame(); fresh = true;
+  if (!active()) return;
+  try { await share(); } catch (e) { following = seeing = false; console.warn(e); }
+}
+async function share() {
+  const now = performance.now();
+  if (!following) {
+    following = true;
+    const c = crop(1), land = c.w > c.h, W = land ? 160 : 120, H = land ? 120 : 160;
+    if (wide.c.width !== W) { wide.c.width = W; wide.c.height = H; }
+    wide.x.drawImage(video, c.x, c.y, c.w, c.h, 0, 0, W, H);
+    const bitmap = await bitmapOf(wide.c);
+    follower.postMessage({ bitmap, time: now }, [bitmap]);
+  }
+  // Look hard while choosing, then only now and then to check that the subject is still there.
+  if (!seeing && zoomGoal === null && !lock?.mine && now - seenTime > (lock ? 900 : empty > 5 ? 500 : 130)) {
+    seeing = true; seenTime = now;
+    upright(eye.c, eye.x, crop(), 320);
+    const bitmap = await bitmapOf(eye.c);
+    seer.postMessage({ bitmap, measure, info: { time: now, zoom, side, turn } }, [bitmap]);
+  }
+}
+
+// ---------- the chosen frame, stuck to its place in the scene ----------
+// Places in the scene are measured in the 1x picture, less the movement since the start.
+let scene = { x: 0, y: 0 }, round = -1, trail = [], lock = null, looks = [], empty = 0, strays = 0, turn = 0, before = null, away = 0, handZoom = false;
 const toWide = p => ({ x: 0.5 + (p.x - 0.5) / zoom, y: 0.5 + (p.y - 0.5) / zoom });
 const fromWide = p => ({ x: 0.5 + (p.x - 0.5) * zoom, y: 0.5 + (p.y - 0.5) * zoom });
-let pickSize = 0.2;
-function followPick() {
-  if (!pickAt && !tracker.patch) return null;
-  const { g, W, H } = greyFrame();
-  if (pickAt) { const p = toWide(pickAt); pickAt = null; pickSize = 0.2 / zoom; tracker.start(g, W, H, p.x * W, p.y * H, pickSize * W / 2); }
-  const at = tracker.step(g, W, H);
-  if (!at) return null;
-  const p = fromWide({ x: at.x / W, y: at.y / H });
-  if (p.x < -0.05 || p.x > 1.05 || p.y < -0.05 || p.y > 1.05) { tracker.stop(); return null; }
-  return { kind: 'object', ...toUpright(p), w: pickSize * zoom, h: pickSize * zoom };
-}
-/** Where the frame the person drew is now, or null if it can't be found any more. */
-function followOwn() {
-  const { g, W, H } = greyFrame();
-  if (own.fresh) {
-    tracker.start(g, W, H, own.x * W, own.y * H, clamp(own.size * W * 0.3, 8, 16));
-    own.fresh = false; own.dx = own.x - tracker.x / W; own.dy = own.y - tracker.y / H;
+const sceneAt = time => trail.reduce((a, b) => Math.abs(b.time - time) < Math.abs(a.time - time) ? b : a, trail[0] ?? { ...scene, time });
+/** Forget the chosen frame and start looking again. */
+function drop() { lock = null; looks = []; empty = strays = away = 0; turn++; guide.reset(); }
+
+/** The follower answered: the scene has moved this far. Runs on every camera frame. */
+function moved(m) {
+  if (!active()) return;
+  if (m.round !== round) {                                   // it lost its place and started again
+    if (lock?.mine && round >= 0) tell('lost');
+    round = m.round; trail = []; drop();
   }
-  const at = tracker.step(g, W, H);
-  return at && { ...toUpright(fromWide({ x: at.x / W + own.dx, y: at.y / H + own.dy })), size: own.size * zoom };
-}
-/** How much brighter or darker the subject should be, in stops. */
-function wantedLight(s) {
-  const W = eye.width, H = eye.height, b = s ?? { x: 0.5, y: 0.5, w: 0.8, h: 0.8 };
-  const x = clamp(Math.round((b.x - b.w / 2) * W), 0, W - 2), y = clamp(Math.round((b.y - b.h / 2) * H), 0, H - 2);
-  const d = ectx.getImageData(x, y, clamp(Math.round(b.w * W), 1, W - x), clamp(Math.round(b.h * H), 1, H - y)).data;
-  let sum = 0; for (let i = 0; i < d.length; i += 4) sum += d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11;
-  const mean = Math.max(sum / (d.length / 4) / 255, 0.05), ev = clamp(2.2 * Math.log2(0.48 / mean) * 0.5, -0.5, 0.9);
-  return Math.abs(ev) < 0.12 ? 0 : Math.round(ev * 20) / 20;
-}
-let slips = 0;
-async function look() {
-  const began = performance.now();
-  if (!document.hidden && $('edit').hidden && $('start').hidden && video.readyState >= 2 && video.videoWidth) {
-    try {
-      const tilt = readTilt(), was = result.phase;
-      const about = () => ({ tilt, zoom, minZoom: MIN, maxZoom: MAX, motion: motion.spin, autoZoom: settings.autoZoom,
-        landscape: (view.clientWidth > view.clientHeight) !== (side !== 0), time: performance.now() / 1000 });
-      let next = null;
-      if (own) {
-        const f = followOwn();
-        if (f) next = composer.toFrame(f, about());
-        else { own = null; tracker.stop(); composer.reset(); tell('lost'); }
-      }
-      if (!next) {
-        const seenAt = zoom;
-        let subject = followPick();
-        if (!subject || measure) {
-          upright(eye, ectx, crop(), 320);
-          subject ??= await vision.find(eye);
-          if (measure) { measure = false; light = wantedLight(subject); }
-          if (subject && zoom !== seenAt) {                  // the zoom moved while we were looking
-            const k = zoom / seenAt;
-            subject = { ...subject, x: 0.5 + (subject.x - 0.5) * k, y: 0.5 + (subject.y - 0.5) * k, w: subject.w * k, h: subject.h * k };
-          }
-        }
-        if (own) return setTimeout(look, 0);                 // a frame was drawn meanwhile
-        next = composer.update({ ...about(), subject });
-      }
-      result = next;
-      if (performance.now() < scanUntil) result = { phase: 'searching', target: null, hint: 'scanning', icon: 'look' };
-      else if (next.zoomTo) zoomGoal = clamp(next.zoomTo, MIN, MAX);
-      showHint();
-      if (result.phase === 'ready' && was !== 'ready') {
-        if (settings.voice) speak(t('shoot'));
-        try { navigator.vibrate?.(30); } catch {}
-        if (settings.autoShoot && performance.now() - lastShot > 3000) shoot();
-      }
-      slips = 0;
-    } catch (e) {
-      console.error(e);
-      if (++slips > 20) { running = false; return showStart('stopped', 'start'); }
-    }
+  scene = { x: m.x, y: m.y }; trail.push({ ...scene, time: m.time }); if (trail.length > 120) trail.shift();
+  const now = performance.now(), was = result.phase;
+  const i = { tilt: readTilt(), zoom, minZoom: MIN, maxZoom: MAX, motion: motion.spin, time: now / 1000 };
+  let next;
+  if (now < scanUntil) next = { phase: 'searching', target: null, hint: 'scanning', icon: 'look' };
+  else if (lock) {
+    const p = toUpright(fromWide({ x: lock.x + scene.x, y: lock.y + scene.y }));
+    away = Math.hypot(p.x - 0.5, p.y - 0.5) > 0.5 + 0.5 * zoom * lock.size ? away + 1 : 0;
+    if (away > 20) { drop(); if (before) { zoomGoal = before; before = null; } return; }      // turned to something else
+    next = guide.follow({ ...p, size: lock.size * zoom, close: lock.close }, i);
+  } else next = empty > 3 ? guide.wide(i) : { phase: 'searching', target: null, hint: 'look', icon: 'look' };
+  if (next.zoomTo) { before ??= zoom; zoomGoal = clamp(next.zoomTo, MIN, MAX); }
+  result = next; showHint();
+  if (result.phase === 'ready' && was !== 'ready') {
+    if (settings.voice) speak(t('shoot'));
+    try { navigator.vibrate?.(30); } catch {}
+    if (settings.autoShoot && now - lastShot > 3000) shoot();
   }
-  setTimeout(look, Math.max(15, 90 - (performance.now() - began)));
 }
-function fresh() { tracker.stop(); pickAt = own = null; composer.reset(); if (zoom !== 1) zoomGoal = 1; }
+
+/** The finder answered, for a picture taken a moment ago. */
+function seen({ subject, light: ev, info }) {
+  if (ev !== null && measure) { measure = false; light = ev; }
+  if (info.side !== side || info.turn !== turn || Math.abs(info.zoom / zoom - 1) > 0.02 || lock?.mine) return;
+  // From the upright picture then, to a fixed place in the scene.
+  const s = sceneAt(info.time), place = p => { const w = toWide(toPage(p)); return { x: w.x - s.x, y: w.y - s.y }; };
+  if (lock) {
+    if (!subject || subject.kind !== lock.kind) return;      // one miss proves nothing; the frame stays
+    const p = place(subject), gone = Math.hypot(p.x - lock.sx, p.y - lock.sy) * zoom;
+    strays = gone > 0.16 ? strays + 1 : 0;
+    if (strays > 2) drop();                                  // the subject itself walked away
+    return;
+  }
+  if (!subject) { empty++; if (empty > 1) looks.shift(); return; }       // a single miss is normal for small things
+  empty = 0;
+  looks.push({ ...subject, ...place(subject), kind: subject.kind, w: subject.w, h: subject.h });
+  if (looks.length > 4) looks.shift();
+  const sure = agree(looks); if (!sure || performance.now() < scanUntil) return;
+  const b = toUpright(fromWide({ x: sure.x + scene.x, y: sure.y + scene.y }));
+  const f = plan({ ...sure, ...b }, { landscape: (view.clientWidth > view.clientHeight) !== (side !== 0), zoom, minZoom: MIN, maxZoom: MAX, autoZoom: settings.autoZoom && !handZoom });
+  fix(f, { kind: sure.kind, sx: sure.x, sy: sure.y, close: f.close });
+}
+/** f: a frame in the upright picture as it is now. */
+function fix(f, more) {
+  const w = toWide(toPage(f)); looks = []; strays = away = 0; turn++; guide.reset();
+  lock = { x: w.x - scene.x, y: w.y - scene.y, size: f.size / zoom, ...more };
+}
+function again() { drop(); before = null; handZoom = false; if (zoom !== 1) zoomGoal = 1; }
 $('scan').onclick = () => {
-  fresh(); measure = true; light = 0;
-  scanUntil = performance.now() + (still.matches ? 300 : 1100);
+  again(); measure = true; light = 0; seenTime = 0;
+  scanUntil = performance.now() + (still.matches ? 300 : 1000);
   const s = $('sweep'); s.classList.remove('on'); void s.offsetWidth; s.classList.add('on');
   result = { phase: 'searching', target: null, hint: 'scanning', icon: 'look' }; showHint();
 };
-$('again').onclick = () => { fresh(); light = 0; };
+$('again').onclick = () => { again(); light = 0; };
 
 // ---------- hints ----------
 const ICONS = {
@@ -251,8 +282,13 @@ const ICONS = {
 };
 let notice = null, hintKey = '';
 function tell(key) { notice = key; showHint(); setTimeout(() => { if (notice === key) { notice = null; showHint(); } }, 1800); }
+let wantKey = '', wantTime = 0;
 function showHint(force) {
-  const key = notice ?? result.hint, icon = notice ? 'photo' : result.icon, go = result.phase === 'ready';
+  const wish = notice ?? result.hint, t0 = performance.now();
+  if (wish !== wantKey) { wantKey = wish; wantTime = t0; }
+  // New words must hold for a moment, so that the label never flickers. Green and notices show at once.
+  if (!force && hintKey && wish !== hint.dataset.key && !notice && result.phase === 'aiming' && t0 - wantTime < 220) return;
+  const key = wish, icon = notice ? 'photo' : result.icon, go = result.phase === 'ready';
   $('shutter').classList.toggle('go', go); hint.classList.toggle('go', go);
   view.classList.toggle('side', side !== 0); view.style.setProperty('--r', side + 'deg');
   hint.style.left = side === 90 ? 'calc(100% - 34px)' : side === -90 ? '34px' : '50%';
@@ -284,24 +320,26 @@ function shape() {                                           // small pictures t
   if (tiny.width === tw) return;
   tiny.width = tw; tiny.height = th; gctx.canvas.width = tw * 1.1; gctx.canvas.height = th * 1.1; view.classList.toggle('land', land);
 }
-let chipTime = -9999;
-function drawChips(now) {                                    // each look shown on what the camera sees
-  if (!chips?.gl || now - chipTime < 1500) return;
-  chipTime = now;
+let chipTime = -9999, chipNext = 99;
+function drawChips(now) {                                    // each look shown on what the camera sees, one per screen refresh
+  if (!chips?.gl) return;
+  const list = $('looks').children;
+  if (chipNext < list.length) {
+    const b = list[chipNext++]; if (chipNext === 1) chips.load(tiny);
+    chips.draw({ x: (tw - 120) / 2, y: (th - 120) / 2, w: 120, h: 120 }, tw, th, 108, 108, recipe({ look: b.dataset.look, ev: light }), 1);
+    return b.firstChild.getContext('2d').drawImage(chips.canvas, 0, 0);
+  }
+  if (now - chipTime < 6000 || result.phase === 'zooming') return;
+  chipTime = now; chipNext = 0;
   shape();
   const c = crop(); tctx.drawImage(video, c.x, c.y, c.w, c.h, 0, 0, tw, th);
-  chips.load(tiny);
-  for (const b of $('looks').children) {
-    chips.draw({ x: (tw - 120) / 2, y: (th - 120) / 2, w: 120, h: 120 }, tw, th, 108, 108, recipe({ look: b.dataset.look, ev: light }), 1);
-    b.firstChild.getContext('2d').drawImage(chips.canvas, 0, 0);
-  }
 }
 const ghost = $('ghost'), gctx = ghost.firstElementChild.getContext('2d');
 let ghostTime = 0;
 function drawGhost(now) {                                    // a small preview of the photo you will get
   const g = result.target, on = result.phase === 'aiming' && g && !sketch && (g.size < 0.8 || Math.hypot(g.x - 0.5, g.y - 0.5) > 0.07);
   ghost.hidden = !on;
-  if (!on || now - ghostTime < 120) return;
+  if (!on || now - ghostTime < 250 || chipNext < 99 && chipNext < $('looks').children.length) return;
   ghostTime = now;
   const p = toPage(g), c = crop(), w = c.w * g.size, h = c.h * g.size, vw = video.videoWidth, vh = video.videoHeight;
   const x = clamp(c.x + p.x * c.w - w / 2, 0, vw - w), y = clamp(c.y + p.y * c.h - h / 2, 0, vh - h);
@@ -317,37 +355,67 @@ function brackets(cx, cy, w, h, color, width) {
   for (const [x, y, sx, sy] of [[l, k, 1, 1], [r, k, -1, 1], [r, b, -1, -1], [l, b, 1, -1]]) {
     dctx.moveTo(x, y + sy * a); dctx.lineTo(x, y + sy * q); dctx.quadraticCurveTo(x, y, x + sx * q, y); dctx.lineTo(x + sx * a, y);
   }
+  dctx.strokeStyle = '#0005'; dctx.lineWidth = width + 2.5; dctx.stroke();      // a thin dark edge, so it reads on white too
   dctx.strokeStyle = color; dctx.lineWidth = width; dctx.stroke();
 }
 function line(x1, y1, x2, y2, color, width) { dctx.beginPath(); dctx.moveTo(x1, y1); dctx.lineTo(x2, y2); dctx.strokeStyle = color; dctx.lineWidth = width; dctx.stroke(); }
-let last = 0;
+/** Calms small shakes and keeps up with real movement (a "one euro" filter). */
+class Calm {
+  constructor() { this.v = null; this.d = 0; }
+  step(x, dt) {
+    if (this.v === null || dt <= 0) { this.v = x; this.d = 0; return x; }
+    const mix = hz => 1 / (1 + 1 / (2 * Math.PI * hz * dt));
+    this.d += ((x - this.v) / dt - this.d) * mix(1.5);
+    return this.v += (x - this.v) * mix(1.8 + 0.03 * Math.abs(this.d));
+  }
+}
+let calm = null;
+// If this phone can't keep up, use a lighter picture rather than a jerky one.
+let slow = 0, ease = 0;
+function watch(dt) {
+  slow += ((dt > 0.04 ? 1 : 0) - slow) * 0.02;
+  if (slow < 0.5 || ease > 1) return;
+  slow = 0; ease++;
+  if (ease === 2) stream?.getVideoTracks()[0]?.applyConstraints({ width: { ideal: 1920 }, height: { ideal: 1440 }, frameRate: { ideal: 30 } }).catch(() => {});
+}
+let last = 0, drawnAs = '';
 function paint(now) {
   if (running) requestAnimationFrame(paint);
   if (!$('edit').hidden || !video.videoWidth) return;
-  const dt = Math.min((now - last) / 1000, 0.1); last = now;
+  const dt = Math.min((now - last) / 1000, 0.1); last = now; watch(dt);
   if (zoomGoal !== null) {                                   // glide: four times closer in a second
     const step = Math.log2(zoomGoal / zoom);
-    if (Math.abs(step) < 0.01) { zoom = zoomGoal; zoomGoal = null; } else zoom *= 2 ** (Math.sign(step) * Math.min(Math.abs(step), 2 * dt));
+    if (Math.abs(step) < 0.008) { zoom = zoomGoal; zoomGoal = null; }
+    else zoom *= 2 ** (Math.sign(step) * Math.min(Math.abs(step), Math.min(2.4, Math.abs(step) * 5 + 0.15) * dt));   // quick, then soft
     showZoom();
   }
   const W = view.clientWidth, H = view.clientHeight, d = Math.min(devicePixelRatio || 1, 3);
-  if (film?.gl && video.readyState >= 2) {
-    const k = Math.min(d, 2);
-    film.load(video); film.draw(crop(), video.videoWidth, video.videoHeight, Math.round(W * k), Math.round(H * k), recipe(editNow()), Math.floor(now / 80) % 64);
-  } else if (!film) video.style.transform = `scale(${zoom})`;
+  // Without a look, the phone shows the camera itself, which costs nothing. With one, colour each new camera picture once.
+  const coloured = film?.gl && (settings.look !== 'asl' || light !== 0);
+  view.classList.toggle('plain', !coloured);
+  video.style.transform = `scale(${zoom})`;
+  if (coloured) {
+    const state = settings.look + light + zoom + W;
+    if ((fresh || state !== drawnAs) && video.readyState >= 2) {
+      const k = ease ? 1 : Math.min(d, 1.5);
+      if (fresh) film.load(video);
+      film.draw(crop(), video.videoWidth, video.videoHeight, Math.round(W * k), Math.round(H * k), recipe(editNow()), Math.floor(now / 80) % 64);
+      fresh = false; drawnAs = state;
+    }
+  }
   drawChips(now); drawGhost(now);
 
-  const pw = Math.round(W * d), ph = Math.round(H * d);
+  const q = Math.min(d, 2), pw = Math.round(W * q), ph = Math.round(H * q);
   if (draw.width !== pw || draw.height !== ph) { draw.width = pw; draw.height = ph; }
-  dctx.setTransform(d, 0, 0, d, 0, 0); dctx.clearRect(0, 0, W, H);
+  dctx.setTransform(q, 0, 0, q, 0, 0); dctx.clearRect(0, 0, W, H);
   dctx.lineCap = dctx.lineJoin = 'round';
   if (settings.grid) for (const f of [1 / 3, 2 / 3]) { line(W * f, 0, W * f, H, '#ffffff59', 1); line(0, H * f, W, H * f, '#ffffff59', 1); }
-  dctx.shadowColor = '#0009'; dctx.shadowBlur = 5;
   if (sketch) {
     const s = sketch.size; brackets(sketch.x * W, sketch.y * H, W * s, H * s, GO, 4);
   } else if (result.target) {
-    const g = result.target, p = toPage(g), want = { x: p.x * W, y: p.y * H, s: g.size }, k = 1 - Math.exp(-dt * 14);
-    shown = shown ? { x: shown.x + (want.x - shown.x) * k, y: shown.y + (want.y - shown.y) * k, s: shown.s + (want.s - shown.s) * k } : want;
+    const g = result.target, p = toPage(g);
+    calm ??= { x: new Calm(), y: new Calm(), s: new Calm() };
+    shown = { x: calm.x.step(p.x * W, dt), y: calm.y.step(p.y * H, dt), s: calm.s.step(g.size * 300, dt) / 300 };
     const locked = result.phase !== 'aiming';
     if (!locked) {
       dctx.setLineDash([2, 8]); line(W / 2, H / 2, shown.x, shown.y, '#fffc', 2.5); dctx.setLineDash([]);
@@ -355,7 +423,7 @@ function paint(now) {
       dctx.beginPath(); dctx.arc(shown.x, shown.y, 17, 0, 7); dctx.strokeStyle = GO; dctx.lineWidth = 4; dctx.stroke();
     }
     brackets(shown.x, shown.y, W * shown.s, H * shown.s, locked ? GO : '#fff', locked ? 5 : 4);
-  } else shown = null;
+  } else calm = null;
   if (result.icon === 'cw' || result.icon === 'ccw') {       // a line that shows true level
     dctx.save(); dctx.translate(W / 2, H / 2); dctx.rotate(Math.atan2(-motion.gx, -motion.gy) - pageAngle() * Math.PI / 180);
     line(-60, 0, 60, 0, GO, 3); dctx.restore();
@@ -375,14 +443,14 @@ function showZoom() {
   view.dataset.zoom = zoom.toFixed(3);
 }
 showZoom();
-$('zoom').onclick = e => { const z = e.target.closest('button')?.dataset.z; if (z) { composer.userZoomed(); zoomGoal = +z; } };
+$('zoom').onclick = e => { const z = e.target.closest('button')?.dataset.z; if (z) { before = null; handZoom = true; if (!lock?.mine) drop(); guide.userZoomed(); zoomGoal = +z; } };
 const fingers = new Map();
 let pinch = null, press = null;
 const gap = () => { const [a, b] = [...fingers.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
 view.addEventListener('pointerdown', e => {
   fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (fingers.size === 1) { press = { x: e.clientX, y: e.clientY }; try { view.setPointerCapture(e.pointerId); } catch {} }
-  if (fingers.size === 2) { press = sketch = null; pinch = { gap: gap(), zoom }; composer.userZoomed(); zoomGoal = null; }
+  if (fingers.size === 2) { press = sketch = null; pinch = { gap: gap(), zoom }; before = null; handZoom = true; drop(); zoomGoal = null; }
 });
 view.addEventListener('pointermove', e => {
   if (!fingers.has(e.pointerId)) return;
@@ -398,12 +466,13 @@ view.addEventListener('pointermove', e => {
 });
 for (const type of ['pointerup', 'pointercancel']) view.addEventListener(type, e => {
   if (type === 'pointerup' && press && fingers.size === 1) {
+    before = null;
     if (sketch) {
-      const s = sketch;
-      if (s.size > 0.14) { tracker.stop(); pickAt = null; composer.reset(); own = { ...toWide(s), size: Math.max(s.size / zoom, 1 / MAX), fresh: true }; }
-    } else {
-      const r = view.getBoundingClientRect();
-      own = null; tracker.stop(); pickAt = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height }; composer.reset();
+      if (sketch.size > 0.14) { const u = toUpright(sketch); fix({ ...u, size: Math.max(sketch.size, zoom / MAX) }, { mine: true }); }
+    } else {                                                 // a tap: frame that thing, a third larger than a finger
+      const r = view.getBoundingClientRect(), p = toUpright({ x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height });
+      const f = plan({ kind: 'object', ...p, w: 0.24, h: 0.24 }, { landscape: false, zoom, minZoom: MIN, maxZoom: MAX, autoZoom: settings.autoZoom });
+      fix(f, { mine: true });
     }
   }
   sketch = null; fingers.delete(e.pointerId); if (fingers.size < 2) pinch = null; if (!fingers.size) press = null;
@@ -425,6 +494,12 @@ store.all().then(async list => {
 $('shots').onclick = () => { if (shots.length) openEditor(shots, async () => { const l = shots.at(-1); if (l) l.thumb ??= await thumb(l); showShots(); }); else tell('none'); };
 
 const sheet = document.createElement('canvas'), sctx = sheet.getContext('2d');
+function quickThumb(edit) {
+  const c = document.createElement('canvas'), k = 180 / Math.max(sheet.width, sheet.height);
+  c.width = Math.round(sheet.width * k); c.height = Math.round(sheet.height * k);
+  c.getContext('2d').drawImage(sheet, 0, 0, c.width, c.height);
+  return develop(c, edit, 180).toDataURL('image/jpeg', 0.8);
+}
 let busy = false;
 async function shoot() {
   if (busy || !running || !video.videoWidth) return;
@@ -433,10 +508,10 @@ async function shoot() {
     $('blink').classList.add('on'); setTimeout(() => $('blink').classList.remove('on'), 90);
     const c = crop(); sctx.imageSmoothingQuality = 'high';
     upright(sheet, sctx, c, Math.max(c.w, c.h));              // every pixel the camera gives; colour is added later, so it can be undone
+    const edit = editNow(), quick = quickThumb(edit);
     const blob = await new Promise(r => sheet.toBlob(r, 'image/jpeg', 0.95));
     if (!blob) throw new Error('no picture');
-    const shot = { id: Date.now(), blob, edit: editNow() };
-    shot.thumb = await thumb(shot).catch(() => null);
+    const shot = { id: Date.now(), blob, edit, thumb: quick };
     shots.push(shot); showShots(); tell('got');
     await store.put(shot).catch(() => tell('full'));
   } catch (e) { console.error(e); tell('badShot'); }

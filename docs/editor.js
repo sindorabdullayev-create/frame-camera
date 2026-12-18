@@ -1,6 +1,6 @@
-import { t } from './words.js';
-import { LOOKS, RATIOS, develop } from './look.js';
-import { store } from './store.js';
+import { t } from './words.js?v=3';
+import { LOOKS, RATIOS, develop } from './look.js?v=3';
+import { store } from './store.js?v=3';
 
 const $ = id => document.getElementById(id);
 const SLIDERS = ['ev', 'con', 'warm', 'sat', 'sh', 'hi', 'fade', 'grain', 'vig'];

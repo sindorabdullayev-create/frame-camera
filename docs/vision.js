@@ -1,4 +1,11 @@
 // Finds what the picture is about. Everything runs on the phone; no picture is sent anywhere.
+// Runs in the background (see-worker.js), so that the camera picture never has to wait for it.
+import { Human } from './lib/human.esm.js';
+
+const makeCanvas = (w, h) => {
+  if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w, h);
+  const c = document.createElement('canvas'); c.width = w; c.height = h; return c;
+};
 const ANIMALS = new Set(['bird', 'cat', 'dog', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe']);
 const SKIP = new Set(['dining table', 'bed', 'couch']);
 const mid = r => ({ x: r[0] + r[2] / 2, y: r[1] + r[3] / 2, w: r[2], h: r[3] });
@@ -9,24 +16,39 @@ export class Vision {
   async load() {
     const off = { enabled: false };
     const config = {
-      backend: 'humangl', modelBasePath: new URL('models/', document.baseURI).href, debug: false, warmup: 'none', cacheSensitivity: 0,
+      backend: 'wasm', wasmPath: new URL('lib/', import.meta.url).href,   // on the processor: the graphics chip stays free for the camera
+      modelBasePath: new URL('models/', import.meta.url).href, debug: false, warmup: 'none', cacheSensitivity: 0,
       filter: off, gesture: off, body: off, hand: off, segmentation: off,
       face: { enabled: true, detector: { rotation: false, maxDetected: 6, minConfidence: 0.65, skipFrames: 0, skipTime: 0 },
         mesh: off, attention: off, iris: off, description: off, emotion: off, antispoof: off, liveness: off },
-      object: { enabled: true, minConfidence: 0.3, maxDetected: 8, skipFrames: 0, skipTime: 0 },
+      object: { enabled: true, minConfidence: 0.24, maxDetected: 8, skipFrames: 0, skipTime: 0 },
     };
-    const Human = window.Human.Human ?? window.Human.default;
     this.human = new Human(config);
     await this.human.load();
-    const blank = document.createElement('canvas'); blank.width = 240; blank.height = 320;
+    const blank = makeCanvas(240, 320);
     blank.getContext('2d').fillRect(0, 0, 240, 320);
     await this.human.detect(blank);      // the first run is slow, so do it behind the loading screen
   }
 
-  /** canvas: the upright picture. Returns {kind,x,y,w,h} or null. */
+  /** One picture: {bitmap, measure}. Returns {subject, light}. */
+  async look({ bitmap, measure }) {
+    const W = bitmap.width, H = bitmap.height;
+    if (this.canvas?.width !== W || this.canvas?.height !== H) { this.canvas = makeCanvas(W, H); this.ctx = this.canvas.getContext('2d', { willReadFrequently: true }); }
+    this.ctx.drawImage(bitmap, 0, 0); bitmap.close?.();
+    const subject = await this.find(this.canvas);
+    return { subject, light: measure ? wantedLight(this.ctx, W, H, subject) : null };
+  }
+
+  /** canvas: the upright picture. Returns {kind,x,y,w,h} or null. Faces come first; the slower search runs only without one. */
   async find(canvas) {
-    const r = await this.human.detect(canvas);
+    let r = await this.human.detect(canvas, { object: { enabled: false } });
     if (r.error) throw new Error(r.error);
+    const face0 = r.face;
+    if (!face0.some(f => f.boxRaw[3] >= 0.07)) {
+      r = await this.human.detect(canvas, { face: { enabled: false }, object: { enabled: true } });
+      if (r.error) throw new Error(r.error);
+      r = { face: face0, object: r.object };
+    } else r = { face: face0, object: [] };
     const faces = r.face.map(f => mid(f.boxRaw)).filter(b => b.h > 0.03);
     const things = r.object.map(o => ({ label: o.label, score: o.score, ...mid(o.boxRaw) }));
     const people = things.filter(t => t.label === 'person' && t.h > 0.12);
@@ -53,11 +75,10 @@ export class Vision {
 }
 
 // Fallback for things the detector has no name for: one compact patch whose colour differs from the rest.
-const small = document.createElement('canvas');
-const sctx = small.getContext('2d', { willReadFrequently: true });
+let small = null, sctx = null;
 export function standout(canvas) {
   const land = canvas.width > canvas.height, W = land ? 48 : 36, H = land ? 36 : 48;
-  small.width = W; small.height = H;
+  if (small?.width !== W) { small = makeCanvas(W, H); sctx = small.getContext('2d', { willReadFrequently: true }); }
   sctx.drawImage(canvas, 0, 0, W, H);
   const d = sctx.getImageData(0, 0, W, H).data, n = W * H;
   // The edge of the picture stands for the background.
@@ -90,54 +111,13 @@ export function standout(canvas) {
   return { kind: 'object', x: best.x0 / W + w / 2, y: best.y0 / H + h / 2, w, h };
 }
 
-/** Follows whatever was tapped, by matching a small grey patch from frame to frame. */
-export class Tracker {
-  constructor() { this.patch = null; }
-  stop() { this.patch = null; }
 
-  start(grey, W, H, cx, cy, half) {
-    this.half = Math.round(clampInt(half, 5, 16));
-    this.x = clampInt(cx, this.half, W - 1 - this.half); this.y = clampInt(cy, this.half, H - 1 - this.half);
-    this.patch = cut(grey, W, this.x, this.y, this.half);
-    this.misses = 0;
-  }
-
-  /** Returns {x, y} in pixels, or null once it has been lost. */
-  step(grey, W, H) {
-    if (!this.patch) return null;
-    const h = this.half, reach = 14;
-    let best = -1, bx = this.x, by = this.y;
-    const test = (x, y) => {
-      if (x < h || y < h || x >= W - h || y >= H - h) return;
-      const s = match(this.patch, grey, W, x, y, h);
-      if (s > best) { best = s; bx = x; by = y; }
-    };
-    for (let y = this.y - reach; y <= this.y + reach; y += 2) for (let x = this.x - reach; x <= this.x + reach; x += 2) test(x, y);
-    const mx = bx, my = by;
-    for (let y = my - 1; y <= my + 1; y++) for (let x = mx - 1; x <= mx + 1; x++) test(x, y);
-    if (best < 0.55) {
-      if (++this.misses > 8) { this.patch = null; return null; }
-      return { x: this.x, y: this.y };
-    }
-    this.misses = 0; this.x = bx; this.y = by;
-    if (best > 0.8) {                                  // adapt slowly to light and angle
-      const now = cut(grey, W, bx, by, h);
-      for (let k = 0; k < now.length; k++) this.patch[k] += (now[k] - this.patch[k]) * 0.08;
-    }
-    return { x: bx, y: by };
-  }
-}
-const clampInt = (v, a, b) => Math.round(Math.min(Math.max(v, a), b));
-function cut(g, W, cx, cy, h) {
-  const out = new Float32Array((2 * h + 1) ** 2); let k = 0;
-  for (let y = -h; y <= h; y++) for (let x = -h; x <= h; x++) out[k++] = g[(cy + y) * W + cx + x];
-  return out;
-}
-function match(p, g, W, cx, cy, h) {
-  let k = 0, n = 0, a = 0, b = 0, aa = 0, bb = 0, ab = 0;
-  for (let y = -h; y <= h; y++) { const row = (cy + y) * W + cx; for (let x = -h; x <= h; x++) {
-    const u = p[k++], v = g[row + x]; n++; a += u; b += v; aa += u * u; bb += v * v; ab += u * v;
-  } }
-  const va = aa - a * a / n, vb = bb - b * b / n;
-  return va < n * 4 || vb < n * 4 ? -1 : (ab - a * b / n) / Math.sqrt(va * vb);
+/** How much brighter or darker the subject should be, in stops. */
+function wantedLight(ctx, W, H, s) {
+  const b = s ?? { x: 0.5, y: 0.5, w: 0.8, h: 0.8 }, fit = (v, a, z) => Math.min(Math.max(Math.round(v), a), z);
+  const x = fit((b.x - b.w / 2) * W, 0, W - 2), y = fit((b.y - b.h / 2) * H, 0, H - 2);
+  const d = ctx.getImageData(x, y, fit(b.w * W, 1, W - x), fit(b.h * H, 1, H - y)).data;
+  let sum = 0; for (let i = 0; i < d.length; i += 4) sum += d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11;
+  const mean = Math.max(sum / (d.length / 4) / 255, 0.05), ev = Math.min(Math.max(2.2 * Math.log2(0.48 / mean) * 0.5, -0.5), 0.9);
+  return Math.abs(ev) < 0.12 ? 0 : Math.round(ev * 20) / 20;
 }

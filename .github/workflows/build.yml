@@ -4,6 +4,7 @@ name: Build Frame
 on:
   push:
     branches: [main]
+    paths-ignore: ['docs/**', '**.md']   # the Safari version needs no build
   workflow_dispatch:
 
 permissions:

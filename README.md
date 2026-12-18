@@ -8,6 +8,10 @@ Everything runs on the phone.
 - Camera button (iPhone 16 and later): Settings > Camera > Camera Control > Frame.
 - Any iPhone with iOS 18: add "Find a shot" to Control Center, the Lock Screen or the Action button.
 
+## Safari version
+
+`docs/` is a version that runs in the browser with nothing to install. GitHub Pages serves it.
+
 ## Build it without Xcode
 
 Push to `main`. GitHub builds the app on its own Mac (see the Actions tab) and keeps `Frame.ipa`

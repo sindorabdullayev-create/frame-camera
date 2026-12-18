@@ -14,6 +14,9 @@ const wanted = (kind, land) => ({ face: land ? 0.28 : 0.2, group: 0.55, person: 
 const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
 const mix = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, w: a.w + (b.w - a.w) * t, h: a.h + (b.h - a.h) * t });
 
+const FULL = { x: 0.5, y: 0.5, size: 0.92 };
+const ZOOMING = () => ({ phase: 'zooming', target: FULL, hint: 'hold', icon: 'zoom' });
+
 export class Composer {
   constructor() { this.reset(); }
 
@@ -55,13 +58,8 @@ export class Composer {
   }
 
   compose(i) {
-    const b = this.box, full = { x: 0.5, y: 0.5, size: 0.92 };
-    if (this.phase === 'zooming' && this.goal) {
-      if (Math.abs(i.zoom / this.goal - 1) > 0.04 && i.time < this.deadline) {
-        return { phase: 'zooming', target: full, hint: 'Hold it there', icon: 'zoom' };
-      }
-      Object.assign(this, { goal: null, settled: true, zoomEnd: i.time, good: null, phase: 'aiming' });
-    }
+    const b = this.box;
+    if (this.waiting(i)) return ZOOMING();
 
     // How much closer should the picture be?
     const ratio = wanted(this.kind, i.landscape) / Math.max(size(this.kind, b), 0.01);
@@ -76,32 +74,51 @@ export class Composer {
 
     // Where should the subject sit, and how far off is it now?
     const aim = this.place(b, z, i.landscape);
-    const dx = b.x - aim[0], dy = b.y - aim[1];
+    return this.land(b.x - aim[0], b.y - aim[1], z, i, tooClose);
+  }
+
+  /** Guide to a frame the person drew. f: {x, y, size} of that frame in the picture now. */
+  toFrame(f, i) {
+    if (this.waiting(i)) return ZOOMING();
+    let z = clamp(1 / f.size, i.minZoom / i.zoom, Math.max(i.maxZoom / i.zoom, i.minZoom / i.zoom));
+    if (Math.abs(z - 1) < 0.08) z = 1;
+    return this.land(f.x - 0.5, f.y - 0.5, z, i, false);
+  }
+
+  /** True while the camera is still zooming. */
+  waiting(i) {
+    if (this.phase !== 'zooming' || !this.goal) return false;
+    if (Math.abs(i.zoom / this.goal - 1) > 0.04 && i.time < this.deadline) return true;
+    Object.assign(this, { goal: null, settled: true, zoomEnd: i.time, good: null, phase: 'aiming' });
+    return false;
+  }
+
+  /** dx, dy: how far the camera must still turn. z: how much to zoom once it points there. */
+  land(dx, dy, z, i, tooClose) {
     const target = { x: clamp(0.5 + dx, 0.1, 0.9), y: clamp(0.5 + dy, 0.1, 0.9), size: Math.min(1 / z, 0.86) };
     const aiming = (hint, icon) => { this.phase = 'aiming'; return { phase: 'aiming', target, hint, icon }; };
-
     if (Math.hypot(dx, dy) > (this.phase === 'ready' ? 0.12 : 0.07 / Math.sqrt(Math.max(z, 1)))) {
       this.good = null;
       return Math.abs(dx) > Math.abs(dy)
-        ? (dx > 0 ? aiming('Move right', 'right') : aiming('Move left', 'left'))
-        : (dy > 0 ? aiming('Aim lower', 'down') : aiming('Aim higher', 'up'));
+        ? (dx > 0 ? aiming('right', 'right') : aiming('left', 'left'))
+        : (dy > 0 ? aiming('lower', 'down') : aiming('higher', 'up'));
     }
-    if (this.crooked(i)) { this.good = null; return aiming('Straighten up', i.tilt > 0 ? 'cw' : 'ccw'); }
+    if (this.crooked(i)) { this.good = null; return aiming('straighten', i.tilt > 0 ? 'cw' : 'ccw'); }
 
     this.good ??= i.time;
     const held = i.time - this.good;
     if (z !== 1) {
-      if (held <= 0.25) return aiming('Hold it there', 'zoom');
+      if (held <= 0.25) return aiming('hold', 'zoom');
       this.before ??= i.zoom;
       Object.assign(this, { goal: i.zoom * z, deadline: i.time + 2.5, phase: 'zooming' });
-      return { phase: 'zooming', target: full, hint: 'Hold it there', icon: 'zoom', zoomTo: this.goal };
+      return { ...ZOOMING(), zoomTo: this.goal };
     }
-    if (tooClose && held < 2) return aiming('Step back a little', 'back');
+    if (tooClose && held < 2) return aiming('back', 'back');
     if (this.phase === 'ready' || (held > 0.3 && i.motion < 0.35)) {
       this.phase = 'ready';
-      return { phase: 'ready', target: full, hint: 'Take the shot', icon: 'check' };
+      return { phase: 'ready', target: FULL, hint: 'shoot', icon: 'check' };
     }
-    return aiming('Hold still', 'still');
+    return aiming('still', 'still');
   }
 
   /** Nothing stands out: a wide view. Level and steady is what matters. */
@@ -109,14 +126,14 @@ export class Composer {
     const looking = (hint, icon) => { this.phase = 'searching'; return { phase: 'searching', target: null, hint, icon }; };
     if (this.before && i.time - this.seen > 2) {
       const back = this.before; this.before = null;
-      if (i.autoZoom && Math.abs(back / i.zoom - 1) > 0.1) return { ...looking('Looking for a shot', 'look'), zoomTo: back };
+      if (i.autoZoom && Math.abs(back / i.zoom - 1) > 0.1) return { ...looking('look', 'look'), zoomTo: back };
     }
-    if (this.crooked(i)) { this.good = null; return looking('Straighten up', i.tilt > 0 ? 'cw' : 'ccw'); }
-    if (i.motion > (this.phase === 'ready' ? 0.6 : 0.25)) { this.good = null; return looking('Looking for a shot', 'look'); }
+    if (this.crooked(i)) { this.good = null; return looking('straighten', i.tilt > 0 ? 'cw' : 'ccw'); }
+    if (i.motion > (this.phase === 'ready' ? 0.6 : 0.25)) { this.good = null; return looking('look', 'look'); }
     this.good ??= i.time;
-    if (i.time - this.good < 1.2) return looking('Hold still for a wide shot', 'still');
+    if (i.time - this.good < 1.2) return looking('wide', 'still');
     this.phase = 'ready';
-    return { phase: 'ready', target: { x: 0.5, y: 0.5, size: 0.92 }, hint: 'Take the shot', icon: 'check' };
+    return { phase: 'ready', target: FULL, hint: 'shoot', icon: 'check' };
   }
 
   crooked(i) { return i.tilt !== null && Math.abs(i.tilt) > (this.phase === 'ready' ? 4 : 2.5); }
